@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# ============================================================
+# gist - 快速创建/更新 GitHub Gist
+#
+# 用法：
+#   gist <file>                    创建私有 Gist
+#   gist <file> --public           创建公开 Gist
+#   gist <file1> <file2> ...       多文件同一个 Gist
+#   gist --update <id> <file>      更新已有 Gist
+#   gist --list                    列出我的 Gist
+#   gist --setup                   配置 GitHub PAT
+#   gist --help                    显示帮助
+#
+# 会自动记住每个文件上次创建的 Gist ID，再次上传同一文件时
+# 自动更新而非新建（可用 --new 强制新建）。
+#
+# PAT 存储在 ~/.secrets/github_pat（权限 600，仅自己可读）
+# Gist ID 映射存储在 ~/.secrets/gist_map（自动维护）
+# ============================================================
+
+set -euo pipefail
+
+SECRETS_DIR="$HOME/.secrets"
+PAT_FILE="$SECRETS_DIR/github_pat"
+MAP_FILE="$SECRETS_DIR/gist_map"
+
+show_help() {
+  cat <<'HELP'
+用法：
+  gist <file>                    创建或更新 Gist（自动识别）
+  gist <file> --new              强制创建新 Gist（即使之前上传过）
+  gist <file> --public           创建公开 Gist
+  gist <file1> <file2> ...       多个文件到同一个 Gist
+  gist --update <id> <file>      更新指定 Gist ID
+  gist --list                    列出我的 Gist（最近20个）
+  gist --delete <id>             删除指定 Gist
+  gist --setup                   配置/更新 GitHub PAT
+  gist --help                    显示帮助
+
+自动更新机制：
+  首次上传文件时，gist 会记住 "文件名 → Gist ID" 的映射。
+  下次对同一文件名执行 gist 时，自动更新已有 Gist 而非新建。
+  映射保存在 ~/.secrets/gist_map
+
+示例：
+  gist notes.md                  首次：创建；再次：自动更新
+  gist notes.md --new            强制创建新 Gist
+  gist --update abc123 notes.md  更新指定 Gist
+  gist --list                    查看我的所有 Gist
+HELP
+}
+
+setup_pat() {
+  mkdir -p "$SECRETS_DIR"
+  chmod 700 "$SECRETS_DIR"
+
+  printf "请输入你的 GitHub Personal Access Token（需要 gist 权限）：\n"
+  printf "生成地址：https://github.com/settings/tokens/new\n\n"
+  read -r -s -p "PAT: " pat
+  printf "\n"
+
+  if [[ -z "$pat" ]]; then
+    printf "错误：PAT 不能为空\n" >&2
+    return 1
+  fi
+
+  printf "%s" "$pat" > "$PAT_FILE"
+  chmod 600 "$PAT_FILE"
+  printf "✅ PAT 已安全保存到 %s（权限 600）\n" "$PAT_FILE"
+}
+
+load_pat() {
+  if [[ ! -f "$PAT_FILE" ]]; then
+    printf "未找到 GitHub PAT，先运行配置...\n" >&2
+    setup_pat
+  fi
+  GITHUB_TOKEN="$(cat "$PAT_FILE" | tr -d '\n')"
+  if [[ -z "$GITHUB_TOKEN" ]]; then
+    printf "错误：PAT 文件为空，请重新运行 gist --setup\n" >&2
+    return 1
+  fi
+}
+
+# --- Gist ID 映射管理 ---
+
+save_mapping() {
+  local filename="$1"
+  local gist_id="$2"
+  touch "$MAP_FILE"
+  chmod 600 "$MAP_FILE"
+  # 删除旧映射，写入新映射
+  if grep -q "^${filename}=" "$MAP_FILE" 2>/dev/null; then
+    local tmp
+    tmp="$(grep -v "^${filename}=" "$MAP_FILE" || true)"
+    printf "%s\n" "$tmp" > "$MAP_FILE"
+  fi
+  printf "%s=%s\n" "$filename" "$gist_id" >> "$MAP_FILE"
+}
+
+lookup_mapping() {
+  local filename="$1"
+  if [[ -f "$MAP_FILE" ]]; then
+    grep "^${filename}=" "$MAP_FILE" 2>/dev/null | tail -1 | cut -d= -f2
+  fi
+}
+
+# --- API 操作 ---
+
+create_gist() {
+  local public="$1"
+  shift
+  local files=("$@")
+
+  local payload
+  payload="$(jq -n --arg desc "$(
+    if [[ ${#files[@]} -eq 1 ]]; then
+      basename "${files[0]}"
+    else
+      printf "%d files" "${#files[@]}"
+    fi
+  )" --argjson public "$public" '{description: $desc, public: $public, files: {}}')"
+
+  for f in "${files[@]}"; do
+    local filename
+    filename="$(basename "$f")"
+    payload="$(jq --arg name "$filename" --rawfile content "$f" \
+      '.files[$name] = {content: $content}' <<< "$payload")"
+  done
+
+  printf "⏳ 创建中...\n"
+
+  local response
+  response="$(curl -s -w "\n%{http_code}" -X POST https://api.github.com/gists \
+    -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/vnd.github+json" \
+    -d @- <<< "$payload")"
+
+  local http_code
+  http_code="$(echo "$response" | tail -1)"
+  local body
+  body="$(echo "$response" | sed '$d')"
+
+  if [[ "$http_code" == "201" ]]; then
+    local url gist_id
+    url="$(echo "$body" | jq -r '.html_url')"
+    gist_id="$(echo "$body" | jq -r '.id')"
+    local visibility
+    [[ "$public" == "true" ]] && visibility="公开" || visibility="私有"
+
+    # 保存文件名到 Gist ID 的映射
+    for f in "${files[@]}"; do
+      save_mapping "$(basename "$f")" "$gist_id"
+    done
+
+    printf "\n✅ Gist 创建成功！（%s）\n" "$visibility"
+    printf "🔗 %s\n" "$url"
+    printf "📎 ID: %s\n\n" "$gist_id"
+    printf "文件：\n"
+    echo "$body" | jq -r '.files | keys[] | "   - " + .'
+  elif [[ "$http_code" == "401" ]]; then
+    printf "❌ 认证失败！PAT 可能已过期，请重新配置：gist --setup\n" >&2
+    return 1
+  else
+    printf "❌ 创建失败（HTTP %s）\n" "$http_code" >&2
+    echo "$body" | jq -r '.message // .' 2>/dev/null >&2
+    return 1
+  fi
+}
+
+update_gist() {
+  local gist_id="$1"
+  shift
+  local files=("$@")
+
+  local payload
+  payload='{"files":{}}'
+
+  for f in "${files[@]}"; do
+    local filename
+    filename="$(basename "$f")"
+    payload="$(jq --arg name "$filename" --rawfile content "$f" \
+      '.files[$name] = {content: $content}' <<< "$payload")"
+  done
+
+  printf "⏳ 更新中...\n"
+
+  # 写入临时文件避免大 payload 通过 stdin 传递的问题
+  local tmpfile
+  tmpfile="$(mktemp)"
+  printf "%s" "$payload" > "$tmpfile"
+
+  local response
+  response="$(curl -s -w "\n%{http_code}" -X PATCH "https://api.github.com/gists/$gist_id" \
+    -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/vnd.github+json" \
+    -d @"$tmpfile")"
+
+  rm -f "$tmpfile"
+
+  local http_code
+  http_code="$(echo "$response" | tail -1)"
+  local body
+  body="$(echo "$response" | sed '$d')"
+
+  if [[ "$http_code" == "200" ]]; then
+    local url
+    url="$(echo "$body" | jq -r '.html_url')"
+
+    # 更新映射
+    for f in "${files[@]}"; do
+      save_mapping "$(basename "$f")" "$gist_id"
+    done
+
+    printf "\n✅ Gist 更新成功！\n"
+    printf "🔗 %s\n\n" "$url"
+    printf "文件：\n"
+    echo "$body" | jq -r '.files | keys[] | "   - " + .'
+  elif [[ "$http_code" == "404" ]]; then
+    printf "❌ Gist %s 不存在或无权限，将创建新 Gist...\n" "$gist_id" >&2
+    return 1
+  elif [[ "$http_code" == "401" ]]; then
+    printf "❌ 认证失败！请重新配置：gist --setup\n" >&2
+    return 1
+  else
+    printf "❌ 更新失败（HTTP %s）\n" "$http_code" >&2
+    echo "$body" | jq -r '.message // .' 2>/dev/null >&2
+    return 1
+  fi
+}
+
+list_gists() {
+  load_pat
+
+  local response
+  response="$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/gists?per_page=20")"
+
+  printf "\n📋 我的 Gist（最近 20 个）：\n\n"
+  printf "%s" "$response" | jq -r '.[] | "  \(.id)  \(.description // "无描述")  \(.html_url)"'
+}
+
+delete_gist() {
+  local gist_id="$1"
+  load_pat
+
+  local http_code
+  http_code="$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+    "https://api.github.com/gists/$gist_id" \
+    -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Accept: application/vnd.github+json")"
+
+  if [[ "$http_code" == "204" ]]; then
+    printf "✅ Gist %s 已删除\n" "$gist_id"
+    # 清理映射
+    if [[ -f "$MAP_FILE" ]]; then
+      local tmp
+      tmp="$(grep -v "=$gist_id$" "$MAP_FILE" || true)"
+      printf "%s\n" "$tmp" > "$MAP_FILE"
+    fi
+  else
+    printf "❌ 删除失败（HTTP %s）\n" "$http_code" >&2
+    return 1
+  fi
+}
+
+# --- 智能上传：自动判断创建还是更新 ---
+
+smart_upload() {
+  local public="false"
+  local force_new=false
+  local files=()
+
+  for arg in "$@"; do
+    case "$arg" in
+      --public) public="true" ;;
+      --new) force_new=true ;;
+      *)
+        if [[ -f "$arg" ]]; then
+          files+=("$arg")
+        else
+          printf "错误：文件 '%s' 不存在\n" "$arg" >&2
+          return 1
+        fi
+        ;;
+    esac
+  done
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    printf "错误：请指定至少一个文件\n" >&2
+    show_help
+    return 1
+  fi
+
+  load_pat
+
+  # 查找已有映射（以第一个文件为准）
+  local existing_id=""
+  if [[ "$force_new" == false ]]; then
+    existing_id="$(lookup_mapping "$(basename "${files[0]}")")"
+  fi
+
+  if [[ -n "$existing_id" && "$force_new" == false ]]; then
+    printf "📎 检测到 \"%s\" 已有 Gist（%s），自动更新...\n" "$(basename "${files[0]}")" "$existing_id"
+    update_gist "$existing_id" "${files[@]}"
+  else
+    create_gist "$public" "${files[@]}"
+  fi
+}
+
+# --- 主入口 ---
+
+case "${1:-}" in
+  --help|-h)
+    show_help
+    ;;
+  --setup)
+    setup_pat
+    ;;
+  --list|-l)
+    list_gists
+    ;;
+  --delete)
+    [[ -z "${2:-}" ]] && { printf "用法：gist --delete <gist-id>\n" >&2; exit 1; }
+    load_pat
+    delete_gist "$2"
+    ;;
+  --update|-u)
+    [[ -z "${2:-}" || -z "${3:-}" ]] && { printf "用法：gist --update <gist-id> <file>\n" >&2; exit 1; }
+    load_pat
+    update_gist "$2" "${@:3}"
+    ;;
+  "")
+    show_help
+    ;;
+  *)
+    smart_upload "$@"
+    ;;
+esac

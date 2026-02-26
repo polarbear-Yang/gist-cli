@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# ============================================================
+# gist - Quick create/update GitHub Gists from the command line
+#
+# Usage:
+#   gist <file>                    Create a private Gist
+#   gist <file> --public           Create a public Gist
+#   gist <file1> <file2> ...       Multiple files in one Gist
+#   gist --update <id> <file>      Update an existing Gist
+#   gist --list                    List my Gists
+#   gist --setup                   Configure GitHub PAT
+#   gist --help                    Show help
+#
+# Automatically remembers the Gist ID for each file. When you
+# upload the same filename again, it updates the existing Gist
+# instead of creating a new one (use --new to force create).
+#
+# PAT stored at ~/.secrets/github_pat (mode 600, owner-only)
+# Gist ID mappings stored at ~/.secrets/gist_map (auto-managed)
+# ============================================================
+
+set -euo pipefail
+
+SECRETS_DIR="$HOME/.secrets"
+PAT_FILE="$SECRETS_DIR/github_pat"
+MAP_FILE="$SECRETS_DIR/gist_map"
+
+show_help() {
+  cat <<'HELP'
+Usage:
+  gist <file>                    Create or update a Gist (auto-detect)
+  gist <file> --new              Force create a new Gist (even if uploaded before)
+  gist <file> --public           Create a public Gist
+  gist <file1> <file2> ...       Multiple files in one Gist
+  gist --update <id> <file>      Update a specific Gist by ID
+  gist --list                    List my Gists (latest 20)
+  gist --delete <id>             Delete a Gist by ID
+  gist --setup                   Configure/update GitHub PAT
+  gist --help                    Show this help
+
+Auto-update mechanism:
+  The first time you upload a file, gist remembers the "filename -> Gist ID"
+  mapping. Next time you run gist on the same filename, it automatically
+  updates the existing Gist instead of creating a new one.
+  Mappings are saved in ~/.secrets/gist_map
+
+Examples:
+  gist notes.md                  First time: create; again: auto-update
+  gist notes.md --new            Force create a new Gist
+  gist --update abc123 notes.md  Update a specific Gist
+  gist --list                    View all my Gists
+HELP
+}
+
+setup_pat() {
+  mkdir -p "$SECRETS_DIR"
+  chmod 700 "$SECRETS_DIR"
+
+  printf "Enter your GitHub Personal Access Token (needs 'gist' scope):\n"
+  printf "Generate one at: https://github.com/settings/tokens/new\n\n"
+  read -r -s -p "PAT: " pat
+  printf "\n"
+
+  if [[ -z "$pat" ]]; then
+    printf "Error: PAT cannot be empty\n" >&2
+    return 1
+  fi
+
+  printf "%s" "$pat" > "$PAT_FILE"
+  chmod 600 "$PAT_FILE"
+  printf "PAT saved securely to %s (mode 600)\n" "$PAT_FILE"
+}
+
+load_pat() {
+  if [[ ! -f "$PAT_FILE" ]]; then
+    printf "GitHub PAT not found, running setup...\n" >&2
+    setup_pat
+  fi
+  GITHUB_TOKEN="$(cat "$PAT_FILE" | tr -d '\n')"
+  if [[ -z "$GITHUB_TOKEN" ]]; then
+    printf "Error: PAT file is empty. Run: gist --setup\n" >&2
+    return 1
+  fi
+}
+
+# --- Gist ID mapping management ---
+
+save_mapping() {
+  local filename="$1"
+  local gist_id="$2"
+  touch "$MAP_FILE"
+  chmod 600 "$MAP_FILE"
+  # Remove old mapping, write new one
+  if grep -q "^${filename}=" "$MAP_FILE" 2>/dev/null; then
+    local tmp
+    tmp="$(grep -v "^${filename}=" "$MAP_FILE" || true)"
+    printf "%s\n" "$tmp" > "$MAP_FILE"
+  fi
+  printf "%s=%s\n" "$filename" "$gist_id" >> "$MAP_FILE"
+}
+
+lookup_mapping() {
+  local filename="$1"
+  if [[ -f "$MAP_FILE" ]]; then
+    grep "^${filename}=" "$MAP_FILE" 2>/dev/null | tail -1 | cut -d= -f2
+  fi
+}
+
+# --- API operations ---
+
+create_gist() {
+  local public="$1"
+  shift
+  local files=("$@")
+
+  local payload
+  payload="$(jq -n --arg desc "$(
+    if [[ ${#files[@]} -eq 1 ]]; then
+      basename "${files[0]}"
+    else
+      printf "%d files" "${#files[@]}"
+    fi
+  )" --argjson public "$public" '{description: $desc, public: $public, files: {}}')"
+
+  for f in "${files[@]}"; do
+    local filename
+    filename="$(basename "$f")"
+    payload="$(jq --arg name "$filename" --rawfile content "$f" \
+      '.files[$name] = {content: $content}' <<< "$payload")"
+  done
+
+  printf "Creating...\n"
+
+  local response
+  response="$(curl -s -w "\n%{http_code}" -X POST https://api.github.com/gists \
+    -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/vnd.github+json" \
+    -d @- <<< "$payload")"
+
+  local http_code
+  http_code="$(echo "$response" | tail -1)"
+  local body
+  body="$(echo "$response" | sed '$d')"
+
+  if [[ "$http_code" == "201" ]]; then
+    local url gist_id
+    url="$(echo "$body" | jq -r '.html_url')"
+    gist_id="$(echo "$body" | jq -r '.id')"
+    local visibility
+    [[ "$public" == "true" ]] && visibility="public" || visibility="private"
+
+    # Save filename-to-Gist-ID mapping
+    for f in "${files[@]}"; do
+      save_mapping "$(basename "$f")" "$gist_id"
+    done
+
+    printf "\nGist created! (%s)\n" "$visibility"
+    printf "URL: %s\n" "$url"
+    printf "ID:  %s\n\n" "$gist_id"
+    printf "Files:\n"
+    echo "$body" | jq -r '.files | keys[] | "   - " + .'
+  elif [[ "$http_code" == "401" ]]; then
+    printf "Error: Authentication failed. PAT may have expired. Run: gist --setup\n" >&2
+    return 1
+  else
+    printf "Error: Create failed (HTTP %s)\n" "$http_code" >&2
+    echo "$body" | jq -r '.message // .' 2>/dev/null >&2
+    return 1
+  fi
+}
+
+update_gist() {
+  local gist_id="$1"
+  shift
+  local files=("$@")
+
+  local payload
+  payload='{"files":{}}'
+
+  for f in "${files[@]}"; do
+    local filename
+    filename="$(basename "$f")"
+    payload="$(jq --arg name "$filename" --rawfile content "$f" \
+      '.files[$name] = {content: $content}' <<< "$payload")"
+  done
+
+  printf "Updating...\n"
+
+  # Write to temp file to avoid large payload issues via stdin
+  local tmpfile
+  tmpfile="$(mktemp)"
+  printf "%s" "$payload" > "$tmpfile"
+
+  local response
+  response="$(curl -s -w "\n%{http_code}" -X PATCH "https://api.github.com/gists/$gist_id" \
+    -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/vnd.github+json" \
+    -d @"$tmpfile")"
+
+  rm -f "$tmpfile"
+
+  local http_code
+  http_code="$(echo "$response" | tail -1)"
+  local body
+  body="$(echo "$response" | sed '$d')"
+
+  if [[ "$http_code" == "200" ]]; then
+    local url
+    url="$(echo "$body" | jq -r '.html_url')"
+
+    # Update mapping
+    for f in "${files[@]}"; do
+      save_mapping "$(basename "$f")" "$gist_id"
+    done
+
+    printf "\nGist updated!\n"
+    printf "URL: %s\n\n" "$url"
+    printf "Files:\n"
+    echo "$body" | jq -r '.files | keys[] | "   - " + .'
+  elif [[ "$http_code" == "404" ]]; then
+    printf "Error: Gist %s not found or no permission. Creating new Gist...\n" "$gist_id" >&2
+    return 1
+  elif [[ "$http_code" == "401" ]]; then
+    printf "Error: Authentication failed. Run: gist --setup\n" >&2
+    return 1
+  else
+    printf "Error: Update failed (HTTP %s)\n" "$http_code" >&2
+    echo "$body" | jq -r '.message // .' 2>/dev/null >&2
+    return 1
+  fi
+}
+
+list_gists() {
+  load_pat
+
+  local response
+  response="$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/gists?per_page=20")"
+
+  printf "\nMy Gists (latest 20):\n\n"
+  printf "%s" "$response" | jq -r '.[] | "  \(.id)  \(.description // "no description")  \(.html_url)"'
+}
+
+delete_gist() {
+  local gist_id="$1"
+  load_pat
+
+  local http_code
+  http_code="$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+    "https://api.github.com/gists/$gist_id" \
+    -H "Authorization: token $GITHUB_TOKEN" \
+    -H "Accept: application/vnd.github+json")"
+
+  if [[ "$http_code" == "204" ]]; then
+    printf "Gist %s deleted\n" "$gist_id"
+    # Clean up mapping
+    if [[ -f "$MAP_FILE" ]]; then
+      local tmp
+      tmp="$(grep -v "=$gist_id$" "$MAP_FILE" || true)"
+      printf "%s\n" "$tmp" > "$MAP_FILE"
+    fi
+  else
+    printf "Error: Delete failed (HTTP %s)\n" "$http_code" >&2
+    return 1
+  fi
+}
+
+# --- Smart upload: auto-detect create vs update ---
+
+smart_upload() {
+  local public="false"
+  local force_new=false
+  local files=()
+
+  for arg in "$@"; do
+    case "$arg" in
+      --public) public="true" ;;
+      --new) force_new=true ;;
+      *)
+        if [[ -f "$arg" ]]; then
+          files+=("$arg")
+        else
+          printf "Error: file '%s' not found\n" "$arg" >&2
+          return 1
+        fi
+        ;;
+    esac
+  done
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    printf "Error: specify at least one file\n" >&2
+    show_help
+    return 1
+  fi
+
+  load_pat
+
+  # Look up existing mapping (based on first file)
+  local existing_id=""
+  if [[ "$force_new" == false ]]; then
+    existing_id="$(lookup_mapping "$(basename "${files[0]}")")"
+  fi
+
+  if [[ -n "$existing_id" && "$force_new" == false ]]; then
+    printf "Found existing Gist for \"%s\" (%s), updating...\n" "$(basename "${files[0]}")" "$existing_id"
+    update_gist "$existing_id" "${files[@]}"
+  else
+    create_gist "$public" "${files[@]}"
+  fi
+}
+
+# --- Main entry ---
+
+case "${1:-}" in
+  --help|-h)
+    show_help
+    ;;
+  --setup)
+    setup_pat
+    ;;
+  --list|-l)
+    list_gists
+    ;;
+  --delete)
+    [[ -z "${2:-}" ]] && { printf "Usage: gist --delete <gist-id>\n" >&2; exit 1; }
+    load_pat
+    delete_gist "$2"
+    ;;
+  --update|-u)
+    [[ -z "${2:-}" || -z "${3:-}" ]] && { printf "Usage: gist --update <gist-id> <file>\n" >&2; exit 1; }
+    load_pat
+    update_gist "$2" "${@:3}"
+    ;;
+  "")
+    show_help
+    ;;
+  *)
+    smart_upload "$@"
+    ;;
+esac
